@@ -3,19 +3,21 @@ import time
 import glfw
 import mujoco
 import numpy as np
+import cv2
 
 import robosuite as suite
 import robosuite.macros as macros
 
 from robosuite.controllers import load_composite_controller_config
+from robosuite.controllers.parts.generic.joint_pos import JointPositionController
 
 
 # ============================================================
 # 1. CONFIGURATION
 # ============================================================
 
-# ENVIRONMENT = "NutAssemblySquare"
-ENVIRONMENT = "Lift"
+ENVIRONMENT = "NutAssemblySquare"
+# ENVIRONMENT = "Lift"
 ROBOT = "Sawyer"
 GRIPPER = "RethinkGripper"
 
@@ -26,12 +28,26 @@ CONTROL_FREQ = 20
 CONTROL_DT = 1.0 / CONTROL_FREQ
 
 POSITION_SENSITIVITY = 1.0
-ROTATION_SENSITIVITY = 0.5
+ROTATION_SENSITIVITY = 0.75
+
+# Maximum joint-position offset per normalized wrist command (rad).
+WRIST_JOINT_STEP = 0.12
+CARTESIAN_STEP = 0.03  # m per full-scale OSC command
+COMMAND_RAMP = 0.35   # normalized units per control step, only on acceleration
+
+# Smooth neutral-return trajectory limits (simulation only).
+HOME_MAX_SPEED = 1.25       # rad/s, reference trajectory
+HOME_MAX_ACCEL = 3.0        # rad/s^2, reference trajectory
+HOME_MIN_DURATION = 2.0     # s
+HOME_POSITION_TOL = 0.02    # rad
+HOME_VELOCITY_TOL = 0.05    # rad/s
+HOME_SETTLE_TIMEOUT = 3.0   # s after reference reaches neutral
+EE_MARKER_RADIUS = 0.008
 
 MIN_SENSITIVITY = 0.025
 MAX_SENSITIVITY = 1.0
 
-ENABLE_CAMERA_OBS = False
+ENABLE_CAMERA_OBS = True
 CAMERA_WIDTH = 256
 CAMERA_HEIGHT = 256
 
@@ -74,6 +90,14 @@ class SawyerSimulator:
         self.external_image = None
         self.wrist_image = None
 
+        # Wrist jogging state is independent of the existing OSC controller.
+        self.wrist_controller = None
+        self.wrist_target = None
+        self.previous_wrist_command = np.zeros(3)
+        self.previous_manual_command = np.zeros(6)
+        self.home_requested = False
+        self.home_plan = None
+
         try:
 
             self.create_environment()
@@ -105,12 +129,12 @@ class SawyerSimulator:
             "type": "OSC_POSE",
 
             "output_max": [
-                0.01, 0.01, 0.01,
+                CARTESIAN_STEP, CARTESIAN_STEP, CARTESIAN_STEP,
                 0.10, 0.10, 0.10
             ],
 
             "output_min": [
-                -0.01, -0.01, -0.01,
+                -CARTESIAN_STEP, -CARTESIAN_STEP, -CARTESIAN_STEP,
                 -0.10, -0.10, -0.10
             ],
 
@@ -135,11 +159,15 @@ class SawyerSimulator:
 
             # Camera observations
             has_offscreen_renderer=ENABLE_CAMERA_OBS,
-            use_camera_obs=ENABLE_CAMERA_OBS,
+            # Capture the four RGB images explicitly once per step below;
+            # avoid having Robosuite render them a second time automatically.
+            use_camera_obs=False,
 
             camera_names=[
                 "agentview",
                 "robot0_eye_in_hand",
+                "robot0_robotview",
+                "sideview",
             ],
 
             camera_heights=CAMERA_HEIGHT,
@@ -147,6 +175,7 @@ class SawyerSimulator:
             camera_depths=False,
 
             use_object_obs=True,
+            initialization_noise=None,
 
             control_freq=CONTROL_FREQ,
             horizon=600,
@@ -157,36 +186,70 @@ class SawyerSimulator:
         )
 
         self.obs = self.env.reset()
+        self.update_camera_observations()
 
-        controller = (
-            self.env.robots[0]
-            .composite_controller
-            .part_controllers["right"]
-        )
+        print("\n========== AVAILABLE CAMERAS ==========")
 
-        print("\n========== CONTROLLER SETTINGS ==========")
-
-        for name in [
-            "name",
-            "input_type",
-            "input_ref_frame",
-            "_goal_update_mode",
-            "uncouple_pos_ori",
-            "kp",
-            "kd",
-            "output_min",
-            "output_max",
-            "ref_name",
-        ]:
+        for camera_id, camera_name in enumerate(
+            self.env.sim.model.camera_names
+        ):
             print(
-                f"{name}:",
-                getattr(controller, name, "Not available")
+                f"ID: {camera_id} | "
+                f"Name: {camera_name} | "
+                f"Position: {self.env.sim.data.cam_xpos[camera_id]}"
             )
+
+        print("=======================================")
+
+        if ENABLE_CAMERA_OBS:
+            print(
+                "Both images identical:",
+                np.array_equal(
+                    self.obs["agentview_image"],
+                    self.obs["robot0_eye_in_hand_image"]
+                )
+            )
+
+        # Verify camera observations
+        print("\n========== CAMERA OBSERVATIONS ==========")
+
+        for key, value in self.obs.items():
+            if key.endswith("_image"):
+                print(
+                    f"{key}: "
+                    f"shape={value.shape}, "
+                    f"dtype={value.dtype}"
+                )
 
         print("=========================================")
 
         self.model = self.env.sim.model._model
         self.data = self.env.sim.data._data
+
+        self.ee_site_id = mujoco.mj_name2id(
+            self.model, mujoco.mjtObj.mjOBJ_SITE,
+            "gripper0_right_grip_site",
+        )
+        if self.ee_site_id < 0:
+            raise RuntimeError("End-effector grip site not found")
+
+        # Resolve all seven Sawyer arm joints by name, not by global qpos order.
+        prefix = self.env.robots[0].robot_model.naming_prefix
+        joint_names = [f"{prefix}right_j{i}" for i in range(7)]
+        self.arm_joint_ids = np.array([
+            mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, name)
+            for name in joint_names
+        ], dtype=int)
+        if np.any(self.arm_joint_ids < 0):
+            raise RuntimeError(f"Could not resolve Sawyer joints: {joint_names}")
+        self.arm_qpos_ids = self.model.jnt_qposadr[self.arm_joint_ids].copy()
+        self.arm_dof_ids = self.model.jnt_dofadr[self.arm_joint_ids].copy()
+
+        # With initialization noise disabled, the startup configuration is
+        # the task's default Sawyer neutral pose (not all-zero joint angles).
+        self.neutral_qpos = self.data.qpos[self.arm_qpos_ids].copy()
+        self.wrist_target = self.neutral_qpos.copy()
+        print("Neutral joint pose [rad]:", np.round(self.neutral_qpos, 4))
 
         self.action_low, self.action_high = (
             self.env.action_spec
@@ -198,8 +261,6 @@ class SawyerSimulator:
                 f"Expected 7 action dimensions, "
                 f"received {self.env.action_dim}"
             )
-
-        self.update_camera_observations()
 
         print("\nEnvironment initialized successfully")
         print("Robot:", ROBOT)
@@ -250,6 +311,11 @@ class SawyerSimulator:
 
         glfw.window_hint(glfw.SAMPLES, 4)
         glfw.window_hint(glfw.RESIZABLE, glfw.TRUE)
+
+        glfw.window_hint(
+            glfw.CONTEXT_CREATION_API,
+            glfw.EGL_CONTEXT_API
+        )
 
         self.window = glfw.create_window(
             WINDOW_WIDTH,
@@ -437,6 +503,11 @@ class SawyerSimulator:
         elif key == glfw.KEY_R:
 
             self.reset_requested = True
+
+        # Plan a smooth arm-only return to the neutral pose.
+        elif key == glfw.KEY_N:
+
+            self.home_requested = True
 
         # Reset camera
         elif key == glfw.KEY_V:
@@ -691,7 +762,7 @@ class SawyerSimulator:
 
             ) * self.position_sensitivity
 
-            # Cartesian rotation
+            # Individual wrist-joint rotation (J4, J5, J6)
             action[3] = (
 
                 self.key_pressed(glfw.KEY_U)
@@ -713,6 +784,22 @@ class SawyerSimulator:
 
             ) * self.rotation_sensitivity
 
+        # Ramp up new movement commands to avoid an abrupt full-size step.
+        # A release immediately commands zero; reversal starts a fresh ramp.
+        for i in range(6):
+            requested = action[i]
+            previous = self.previous_manual_command[i]
+            if abs(requested) < 1e-9:
+                action[i] = 0.0
+            else:
+                if requested * previous < 0:
+                    previous = 0.0
+                if abs(requested) > abs(previous):
+                    action[i] = np.sign(requested) * min(
+                        abs(requested), abs(previous) + COMMAND_RAMP
+                    )
+            self.previous_manual_command[i] = action[i]
+
         # Gripper command
         action[6] = self.gripper_command
 
@@ -732,13 +819,56 @@ class SawyerSimulator:
         if not ENABLE_CAMERA_OBS:
             return
 
-        self.external_image = self.obs[
-            "agentview_image"
+        # External camera
+        self.external_image = self.env.sim.render(
+            camera_name="agentview",
+            width=CAMERA_WIDTH,
+            height=CAMERA_HEIGHT,
+        ).copy()
+        self.obs["agentview_image"] = np.flipud(self.external_image).copy()
+
+        # Wrist camera
+        self.wrist_image = self.env.sim.render(
+            camera_name="robot0_eye_in_hand",
+            width=CAMERA_WIDTH,
+            height=CAMERA_HEIGHT,
+        ).copy()
+        self.obs["robot0_eye_in_hand_image"] = np.flipud(self.wrist_image).copy()
+
+        # Robot-side camera
+        self.head_image = self.env.sim.render(
+            camera_name="robot0_robotview",
+            width=CAMERA_WIDTH,
+            height=CAMERA_HEIGHT,
+        ).copy()
+        self.obs["robot0_robotview_image"] = np.flipud(self.head_image).copy()
+
+        # Table-side camera
+        self.table_image = self.env.sim.render(
+            camera_name="sideview",
+            width=CAMERA_WIDTH,
+            height=CAMERA_HEIGHT,
+        ).copy()
+        self.obs["sideview_image"] = np.flipud(self.table_image).copy()
+
+        # Convert images for OpenCV display
+        camera_views = [
+            ("External Camera", self.external_image),
+            ("Wrist Camera", self.wrist_image),
+            ("Robot View Camera", self.head_image),
+            ("Table Side Camera", self.table_image),
         ]
 
-        self.wrist_image = self.obs[
-            "robot0_eye_in_hand_image"
-        ]
+        for title, image in camera_views:
+
+            view = cv2.cvtColor(
+                np.flipud(image),
+                cv2.COLOR_RGB2BGR
+            )
+
+            cv2.imshow(title, view)
+
+        cv2.waitKey(1)
 
 
     # ========================================================
@@ -768,6 +898,29 @@ class SawyerSimulator:
 
         self.reset_requested = False
 
+        # Reset all control state and hold the same neutral joint pose.
+        self.home_requested = False
+        self.home_plan = None
+        self.wrist_controller = None
+        self.previous_wrist_command[:] = 0.0
+        self.previous_manual_command[:] = 0.0
+
+        # Normally Robosuite already restores neutral because noise is off.
+        # Guarantee the same pose if a task-specific reset overrides it.
+        if not np.allclose(
+            self.data.qpos[self.arm_qpos_ids], self.neutral_qpos, atol=1e-8, rtol=0
+        ):
+            self.data.qpos[self.arm_qpos_ids] = self.neutral_qpos
+            self.data.qvel[self.arm_dof_ids] = 0.0
+            mujoco.mj_forward(self.model, self.data)
+            controller = self.env.robots[0].composite_controller.part_controllers["right"]
+            controller.update(force=True)
+            controller.initial_joint = self.neutral_qpos.copy()
+            controller.reset_goal()
+            self.obs = self.env._get_observations(force_update=True)
+
+        self.wrist_target = self.neutral_qpos.copy()
+
         self.update_camera_observations()
 
         print("Environment reset")
@@ -776,6 +929,84 @@ class SawyerSimulator:
     # ========================================================
     # 17. PHYSICS AND ROBOT CONTROL
     # ========================================================
+
+    def get_wrist_controller(self, osc_controller):
+        """Create Robosuite's existing joint-position controller on demand."""
+
+        if self.wrist_controller is None:
+            self.wrist_controller = JointPositionController(
+                sim=self.env.sim,
+                joint_indexes={
+                    "joints": self.arm_joint_ids.tolist(),
+                    "qpos": self.arm_qpos_ids.tolist(),
+                    "qvel": self.arm_dof_ids.tolist(),
+                },
+                actuator_range=osc_controller.actuator_limits,
+                ref_name="gripper0_right_grip_site",
+                kp=100,
+                damping_ratio=1.2,
+                impedance_mode="fixed",
+                policy_freq=CONTROL_FREQ,
+                input_type="delta",
+            )
+
+        return self.wrist_controller
+
+
+    def plan_neutral_return(self):
+        """Create a time-scaled minimum-jerk reference in seven-joint space."""
+        q0 = self.data.qpos[self.arm_qpos_ids].copy()
+        qf = self.neutral_qpos.copy()
+        distance = float(np.max(np.abs(qf - q0)))
+
+        # A quintic has max normalized velocity 1.875 and
+        # max normalized acceleration 10/sqrt(3).
+        duration = max(
+            HOME_MIN_DURATION,
+            1.875 * distance / HOME_MAX_SPEED,
+            np.sqrt((10.0 / np.sqrt(3.0)) * distance / HOME_MAX_ACCEL),
+        )
+
+        self.home_plan = {
+            "start": q0,
+            "target": qf,
+            "time": float(self.data.time),
+            "duration": float(duration),
+        }
+        self.wrist_target = q0.copy()
+        self.previous_wrist_command[:] = 0.0
+        self.home_requested = False
+        print(f"Returning to neutral (planned {duration:.2f} s)...")
+
+    def home_reference(self):
+        plan = self.home_plan
+        elapsed = max(0.0, self.data.time - plan["time"])
+        u = np.clip((elapsed + CONTROL_DT) / plan["duration"], 0.0, 1.0)
+        blend = 10 * u**3 - 15 * u**4 + 6 * u**5
+        return plan["start"] + blend * (plan["target"] - plan["start"])
+
+    def apply_joint_target(self, controller, action):
+        """Track a joint-space target using the existing Robosuite controller."""
+        joint_controller = self.get_wrist_controller(controller)
+        limited = self.model.jnt_limited[self.arm_joint_ids].astype(bool)
+        limits = self.model.jnt_range[self.arm_joint_ids]
+        self.wrist_target[limited] = np.clip(
+            self.wrist_target[limited], limits[limited, 0], limits[limited, 1]
+        )
+
+        joint_controller.update(force=True)
+        joint_controller.set_goal(np.zeros(7), set_qpos=self.wrist_target.copy())
+
+        # Preserve the original environment and gripper-controller interface.
+        env_action = action.copy()
+        env_action[:6] = 0.0
+        original_run_controller = controller.run_controller
+        controller.run_controller = joint_controller.run_controller
+        try:
+            return self.env.step(env_action)
+        finally:
+            controller.run_controller = original_run_controller
+            controller.new_update = True
 
     def simulation_step(self):
 
@@ -787,30 +1018,79 @@ class SawyerSimulator:
             .part_controllers["right"]
         )
 
-        controller.initial_joint = controller.joint_pos.copy()
+        # Retain the original null-space correction and achieved-mode OSC.
+        controller.initial_joint = self.data.qpos[self.arm_qpos_ids].copy()
+        controller.set_goal_update_mode("achieved")
 
-        if np.any(np.abs(action[3:6]) > 0):
-            print(
-                "Rotation:", np.round(action[3:6], 3),
-                "| EE position:", np.round(controller.ref_pos, 5),
-                "| Linear velocity:", np.round(controller.ref_pos_vel, 5),
-                "| Angular velocity:", np.round(controller.ref_ori_vel, 5),
+        translation_active = np.any(np.abs(action[:3]) > 1e-6)
+        wrist_command = action[3:6].copy()
+        rotation_active = np.any(np.abs(wrist_command) > 1e-6)
+
+        # N starts a new trajectory from the measured arm configuration.
+        # A manual motion key cancels an in-progress return.
+        if self.home_requested:
+            self.plan_neutral_return()
+            translation_active = False
+            rotation_active = False
+            wrist_command[:] = 0.0
+        elif self.home_plan is not None and (translation_active or rotation_active):
+            self.home_plan = None
+            self.wrist_target = self.data.qpos[self.arm_qpos_ids].copy()
+            self.previous_wrist_command[:] = 0.0
+            print("Neutral return cancelled by manual movement.")
+
+        if self.home_plan is not None:
+            self.wrist_target = self.home_reference()
+            self.obs, self.reward, done, info = self.apply_joint_target(
+                controller, action
             )
 
-        # controller._goal_update_mode = "desired"
+            elapsed = self.data.time - self.home_plan["time"]
+            if elapsed >= self.home_plan["duration"]:
+                q = self.data.qpos[self.arm_qpos_ids].copy()
+                dq = self.data.qvel[self.arm_dof_ids]
+                error = np.max(np.abs(q - self.neutral_qpos))
+                if error <= HOME_POSITION_TOL and np.max(np.abs(dq)) <= HOME_VELOCITY_TOL:
+                    self.home_plan = None
+                    self.wrist_target = self.neutral_qpos.copy()
+                    print("Neutral pose reached.")
+                elif elapsed >= self.home_plan["duration"] + HOME_SETTLE_TIMEOUT:
+                    self.home_plan = None
+                    self.wrist_target = q
+                    print(f"Neutral return stopped: error {error:.3f} rad.")
 
-        # print(
-        #     f"Y action: {action[1]:+.3f} | "
-        #     f"Y position: {controller.ref_pos[1]:.5f} | "
-        #     f"Y velocity: {controller.ref_pos_vel[1]:+.5f}"
-        # )
+        # The last wrist target is held until translation resumes.
+        elif not translation_active and (
+            rotation_active or self.wrist_target is not None
+        ):
+            q = self.data.qpos[self.arm_qpos_ids].copy()
 
-        (
-            self.obs,
-            self.reward,
-            done,
-            info,
-        ) = self.env.step(action)
+            if self.wrist_target is None:
+                self.wrist_target = q.copy()
+
+            # Keep J0-J3 at their entry positions; jog J4-J6 independently.
+            for i, command in enumerate(wrist_command):
+                j = i + 4
+                if abs(command) > 1e-6:
+                    self.wrist_target[j] = q[j] + WRIST_JOINT_STEP * command
+                elif abs(self.previous_wrist_command[i]) > 1e-6:
+                    self.wrist_target[j] = q[j]
+
+            self.previous_wrist_command = wrist_command.copy()
+            self.obs, self.reward, done, info = self.apply_joint_target(
+                controller, action
+            )
+        else:
+            # Resume the original Cartesian translation controller from the
+            # current pose, not an old target from before wrist jogging.
+            if self.wrist_target is not None:
+                self.wrist_target = None
+                self.previous_wrist_command[:] = 0.0
+                controller.update(force=True)
+                controller.reset_goal()
+
+            action[3:6] = 0.0
+            self.obs, self.reward, done, info = self.env.step(action)
 
         self.step += 1
 
@@ -820,7 +1100,9 @@ class SawyerSimulator:
 
         self.update_camera_observations()
 
-        # Future dataset recorder:
+        # ---------------------------------------------------------
+        # Future dataset recorder
+        # ---------------------------------------------------------
         #
         # record(
         #     observation=self.obs,
@@ -843,6 +1125,7 @@ class SawyerSimulator:
             "SAWYER MANIPULATION SIMULATOR\n"
             "Environment\n"
             "Simulation\n"
+            "Arm mode\n"
             "Time\n"
             "Steps\n"
             "Reward\n"
@@ -855,6 +1138,7 @@ class SawyerSimulator:
             "\n"
             f"{ENVIRONMENT}\n"
             f"{'PAUSED' if self.paused else 'RUNNING'}\n"
+            f"{'NEUTRAL RETURN' if self.home_plan is not None else ('JOINT HOLD/JOG' if self.wrist_target is not None else 'CARTESIAN')}\n"
             f"{self.data.time:.2f} s\n"
             f"{self.step}\n"
             f"{self.reward:.4f}\n"
@@ -882,12 +1166,13 @@ class SawyerSimulator:
             "W/S : X translation\n"
             "A/D : Y translation\n"
             "E/C : Z translation\n"
-            "U/J : X rotation\n"
-            "I/K : Y rotation\n"
-            "O/L : Z rotation\n"
+            "U/J : J4 rotation\n"
+            "I/K : J5 rotation\n"
+            "O/L : J6 rotation\n"
             "G   : Gripper\n"
             "P   : Pause / Resume\n"
-            "R   : Reset\n"
+            "R   : Reset environment\n"
+            "N   : Return to neutral\n"
             "V   : Reset camera\n"
             "+/- : Sensitivity\n"
             "H   : Hide information\n"
@@ -914,14 +1199,31 @@ class SawyerSimulator:
     # 19. RENDER INTERACTIVE 3D SCENE
     # ========================================================
 
+    def draw_ee_marker(self):
+        # Visualization only: does not modify physics or camera observations.
+        if self.scene.ngeom >= self.scene.maxgeom:
+            return
+
+        mujoco.mjv_initGeom(
+            self.scene.geoms[self.scene.ngeom],
+            mujoco.mjtGeom.mjGEOM_SPHERE,
+            np.full(3, EE_MARKER_RADIUS, dtype=np.float64),
+            self.data.site_xpos[self.ee_site_id].copy(),
+            np.eye(3).flatten(),
+            np.array([1.0, 0.0, 0.0, 1.0], dtype=np.float32),
+        )
+        self.scene.ngeom += 1
+
+
     def render(self):
 
-        # Robosuite's offscreen renderer may change the
-        # active OpenGL context during env.step().
-        # Restore our interactive window context.
+        # Restore interactive OpenGL context
+        glfw.make_context_current(self.window)
 
-        glfw.make_context_current(
-            self.window
+        # Explicitly select the onscreen framebuffer
+        mujoco.mjr_setBuffer(
+            mujoco.mjtFramebuffer.mjFB_WINDOW,
+            self.context,
         )
 
         width, height = glfw.get_framebuffer_size(
@@ -939,28 +1241,20 @@ class SawyerSimulator:
         )
 
         mujoco.mjv_updateScene(
-
             self.model,
-
             self.data,
-
             self.options,
-
             None,
-
             self.camera,
-
             mujoco.mjtCatBit.mjCAT_ALL,
-
             self.scene,
         )
 
+        self.draw_ee_marker()
+
         mujoco.mjr_render(
-
             viewport,
-
             self.scene,
-
             self.context,
         )
 
