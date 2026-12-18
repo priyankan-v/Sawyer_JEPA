@@ -21,6 +21,7 @@ dist/
 /datasets/
 *.log
 MUJOCO_LOG.TXT
+mujoco_menagerie/
 
 # Local settings and credentials
 .env
@@ -30,3 +31,4 @@ MUJOCO_LOG.TXT
 .vscode/
 .DS_Store
 *~
+/mujoco_menagerie/
